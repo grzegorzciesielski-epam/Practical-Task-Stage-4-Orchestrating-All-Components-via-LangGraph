@@ -87,6 +87,18 @@ class RecordingRecorder:
         self.records.append((name, car_number, period, approved_at))
 
 
+MCP_TOKEN = "s3cret-token"
+
+
+@pytest.fixture
+def mcp_server(tmp_path):
+    """Real MCP server (uvicorn in a thread) on a free local port; yields (url, output file)."""
+    from evaluation.load_test import running_mcp_server
+    path = tmp_path / "reservations.txt"
+    with running_mcp_server(path, MCP_TOKEN) as url:
+        yield url, path
+
+
 @pytest.fixture
 def notifier():
     return RecordingNotifier()

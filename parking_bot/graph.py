@@ -1,4 +1,4 @@
-"""LangGraph workflow for the parking chatbot (Stages 1-3).
+"""The single LangGraph workflow of the system: chat (RAG agent) -> administrator approval -> MCP recording.
 
 START -> input_guard -(blocked)-> END
                      -(ok)-----> agent <-> tools   (tools_condition loop)

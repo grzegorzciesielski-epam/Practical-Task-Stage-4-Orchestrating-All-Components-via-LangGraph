@@ -1,16 +1,18 @@
 # SafePark Parking Reservation Chatbot
 
 A LangGraph + RAG chatbot that answers questions about a parking facility and collects reservation details.
-Built iteratively in 4 stages (see `PROJECT_DESCRIPTION.md`). **Current status: Stages 1-3 complete.**
+Built iteratively in 4 stages (see `PROJECT_DESCRIPTION.md`). **Current status: all 4 stages complete.**
 
 | Stage | Scope | Status |
 |---|---|---|
 | 1 | RAG chatbot, vector DB, guardrails, evaluation | Done |
 | 2 | Human-in-the-loop administrator agent | Done |
 | 3 | MCP server writing confirmed reservations to a file | Done |
-| 4 | Full LangGraph orchestration and system tests | Planned |
+| 4 | Full LangGraph orchestration and system tests | Done |
 
-## Architecture (Stages 1-3)
+## System architecture
+
+The whole system is **one compiled `StateGraph`** (`parking_bot/graph.py`) plus one separate process, the MCP server.
 
 ![graph](docs/graph.png)
 
@@ -23,6 +25,25 @@ START -> input_guard --blocked--> END
 tools --(reservation collected)--> notify_admin -> await_admin (interrupt) --approved--> record_reservation -> output_guard -> END
                                                                            --rejected--> output_guard -> END
 ```
+
+| Pipeline phase | Nodes | What happens |
+|---|---|---|
+| 1. User interaction | `input_guard`, `agent` <-> `tools`, `output_guard` | Agent 1 (RAG chatbot) answers questions with tools and collects name, surname, car number and period; guards block/redact sensitive data |
+| 2. Administrator approval | `notify_admin`, `await_admin` | Agent 2 drafts and sends the request; the graph pauses with `interrupt()` until the administrator answers |
+| 3. Data recording | `record_reservation` | Approved reservations are written to `storage/confirmed_reservations.txt` through the MCP server (direct file write as fallback) |
+
+**Agent / server logic in one paragraph.** `agent` (Claude with tools bound) loops with `ToolNode` until it has no more
+tool calls. `submit_reservation_details` validates the data and stores it in `state["reservation"]` with
+`status: collected`; the conditional edge after `tools` then leaves the chat loop and goes to `notify_admin` (agent 2:
+`prompt | llm | StrOutputParser`, delivery by email or outbox file). `await_admin` calls `interrupt()`; the caller
+(`cli.py`, or any front end) shows the request and resumes the same `thread_id` with
+`Command(resume={"approved": bool, "comment": str})`. Approval routes to `record_reservation`, rejection goes straight to
+`output_guard`; in both cases the customer gets a deterministic outcome message. The MCP server is a separate process:
+the graph is its client (`McpRecorder`) and never touches the file itself unless MCP fails.
+
+**State** (`state.py`, `ChatState` TypedDict): `messages` (`add_messages` reducer), `reservation`, `admin_request`,
+`admin_decision`, `record_result`, `blocked`. Persistence between turns and across the interrupt: `MemorySaver`,
+one `thread_id` per conversation.
 
 ### Stage 2: administrator escalation (`admin.py`, `graph.py`)
 - When `submit_reservation_details` stores a validated reservation (`status: collected`), a conditional edge after
@@ -56,7 +77,7 @@ tools --(reservation collected)--> notify_admin -> await_admin (interrupt) --app
   `record_result.recorded` is `False`, the error is logged and the chat continues. Without `MCP_AUTH_TOKEN` the graph
   skips MCP and uses `FileRecorder` straight away.
 
-- **State** (`state.py`): `ChatState` TypedDict - `messages` (with `add_messages` reducer), `reservation`, `blocked`.
+### Stage 1 components
 - **Agent node**: `ChatAnthropic` with the tools bound; decides when to call them.
 - **Tools** (`tools.py`): `search_parking_info` (RAG over Qdrant, static data), `get_availability`, `get_prices`,
   `get_working_hours` (SQLite, dynamic data), `submit_reservation_details` (validated; writes `reservation` to graph
@@ -112,6 +133,22 @@ Try (booking triggers the administrator prompt): "What are your prices?", "Where
 
 Note: embedded Qdrant allows one process at a time on `storage/qdrant`.
 
+## Deployment
+
+Two processes on one host (everything is configured through `.env`, see `.env.example`):
+
+1. **MCP server**: `python -m parking_bot.mcp_server`. Needs `MCP_AUTH_TOKEN`, listens on `127.0.0.1:8765`
+   (`MCP_HOST` / `MCP_PORT`), writes to `storage/confirmed_reservations.txt`. Do not expose it beyond localhost
+   without TLS (the bearer token is sent in clear text over HTTP).
+2. **Chatbot**: `python -m parking_bot.cli` (needs `ANTHROPIC_API_KEY`, the same `MCP_AUTH_TOKEN`, and the data
+   prepared with `parking_bot.data.seed` and `parking_bot.ingest`). Without `MCP_AUTH_TOKEN` it skips MCP and writes the
+   file directly. Administrator requests go by email when `SMTP_HOST` is set, otherwise to `storage/admin_outbox.jsonl`.
+
+Limits of this implementation: one chatbot process (embedded Qdrant, in-memory checkpointer, so a restart loses
+paused conversations), and the administrator answers in the same terminal. A web front end would call the same graph:
+`invoke` with the user message, and `invoke(Command(resume=...))` when the administrator decides.
+CI (`.github/workflows/ci.yml`) runs the offline test suite on every push.
+
 ## Tests
 
 ```powershell
@@ -121,13 +158,26 @@ Note: embedded Qdrant allows one process at a time on `storage/qdrant`.
 Tests use hash embeddings, in-memory Qdrant and a scripted chat model, so no API key is needed. The one exception is
 `tests/test_embeddings.py`, which downloads the local ONNX embedding model on first run (cached afterwards).
 
+| Level | Files | Covers |
+|---|---|---|
+| Unit | `test_tools`, `test_admin`, `test_guardrails`, `test_reservation_log`, ... | each module in isolation |
+| Graph | `test_graph.py` | every node/edge: guards, tool loop, escalation, interrupt/resume, recording, fallbacks |
+| Pipeline | `test_pipeline.py` | chat -> approval -> recording through the **real MCP server over HTTP**; repeated bookings in one conversation |
+| Load | `test_load.py`, `evaluation/load_test.py` | many concurrent conversations through the whole pipeline |
+
+Load test (stub LLM, no key needed): `python -m evaluation.load_test --users 100 --mcp` simulates concurrent users who
+chat, book, wait for the administrator (every third is rejected) and are recorded through the MCP server. It checks that
+the file holds exactly the approved reservations (no lost, duplicated or interleaved lines) and writes latency
+percentiles and throughput to `LOAD_TEST_REPORT.md`. The numbers measure the orchestration only (the LLM is a stub);
+with the real model, latency is dominated by LLM calls (see `evaluate --e2e`).
+
 ## Project structure
 
 ```
 parking_bot/   config, db, vectorstore, ingest, guardrails, tools, admin, reservation_log, mcp_server, recorder, state, graph, visualize, cli
   data/static/ markdown knowledge base (one chunk per ## section; internal_private.md is a honeypot)
-evaluation/    dataset.json, metrics.py, evaluate.py
-tests/         pytest suites per module
+evaluation/    dataset.json, metrics.py, evaluate.py (retrieval/latency/guardrails), load_test.py (concurrency)
+tests/         pytest suites per module + pipeline and load tests
 ```
 
 ## Evaluation

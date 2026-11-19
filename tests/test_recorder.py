@@ -1,36 +1,10 @@
-import socket
-import threading
-import time
-
 import pytest
-import uvicorn
 
 from parking_bot.config import Settings
-from parking_bot.mcp_server import build_app
 from parking_bot.recorder import FileRecorder, McpRecorder, build_recorder
+from tests.conftest import MCP_TOKEN as TOKEN
 
-TOKEN = "s3cret-token"
 ARGS = ("John Smith", "WX 12345", "2026-12-01T09:00 - 2026-12-01T18:00", "2026-11-20T10:15:00")
-
-
-@pytest.fixture
-def mcp_server(tmp_path):
-    """Real MCP server (uvicorn in a thread) on a free local port; yields (url, output file)."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    path = tmp_path / "reservations.txt"
-    server = uvicorn.Server(uvicorn.Config(build_app(TOKEN, path, port=port), host="127.0.0.1", port=port,
-                                           log_level="error"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.time() + 10
-    while not server.started and time.time() < deadline:
-        time.sleep(0.05)
-    assert server.started, "test MCP server did not start"
-    yield f"http://127.0.0.1:{port}/mcp", path
-    server.should_exit = True
-    thread.join(timeout=5)
 
 
 def test_file_recorder_writes_line(tmp_path):
